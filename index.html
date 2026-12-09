@@ -1150,7 +1150,24 @@ const G = {
   roundStartChips: 1000,
   roundDelta: 0,
   levelDone: false,
+  epoch: 0,
+  lastResults: null,
 };
+
+/**
+ * 中止当前这局：把代次 +1，让所有还在 await 里的旧流程图失效。
+ * 切模式 / 重开 / 回主菜单时都要调，否则旧的那局会一直挂着 G.busy，
+ * 新一局点「发牌」就会被 `if (G.busy) return;` 吃掉，表现为点不动。
+ */
+function abortCurrentRound() {
+  G.epoch++;
+  const r = G.humanResolve;
+  G.humanResolve = null;
+  if (r) { try { r(); } catch (e) {} }
+  G.busy = false;
+  G.phase = 'idle';
+  setActiveSeat(null);
+}
 
 function makePlayer(idx, name, isHuman, style, lines, seat) {
   return {
@@ -1409,7 +1426,8 @@ function drawCard() {
   return G.deck.pop();
 }
 
-async function dealTo(target, faceDown) {
+async function dealTo(target, faceDown, ep) {
+  if (ep !== undefined && ep !== G.epoch) return null;
   const card = drawCard();
   target.hand.push(card);
   target.total = handTotal(target.hand);
@@ -1575,18 +1593,21 @@ function aiDecide(p) {
   return a.shouldHit ? 'hit' : 'stand';
 }
 
-async function aiTurn(p) {
+async function aiTurn(p, ep) {
   await sleep(380 * sp());
+  if (ep !== undefined && ep !== G.epoch) return;
   setActiveSeat(p.seat);
   let guard = 0;
   while (p.status === 'idle' && guard++ < 30) {
+    if (ep !== undefined && ep !== G.epoch) return;
     if (p.total >= BUST - EPS) { p.status = 'stood'; break; }
     if (G.rules.fiveSmall && p.hand.length >= 5) { p.status = 'stood'; break; }
     const act = aiDecide(p);
     if (act === 'hit') {
       if (Math.random() < 0.55 && p.lines) logMsg('<b>' + p.name + '</b>：' + pick(p.lines.hit));
       SFX.hit();
-      await dealTo(p, false);
+      await dealTo(p, false, ep);
+      if (ep !== undefined && ep !== G.epoch) return;
       if (isBust(p.total)) {
         p.status = 'busted';
         SFX.bust();
@@ -1595,12 +1616,14 @@ async function aiTurn(p) {
         break;
       }
       await sleep(300 * sp());
+      if (ep !== undefined && ep !== G.epoch) return;
     } else {
       p.status = 'stood';
       if (p.lines) logMsg('<b>' + p.name + '</b>：' + pick(p.lines.stand));
       break;
     }
   }
+  if (ep !== undefined && ep !== G.epoch) return;
   if (p.status === 'idle') p.status = 'stood';
   renderTags(p);
   updateSeatNumbers(p);
@@ -1626,26 +1649,30 @@ function dealerWantsHit() {
   return false;
 }
 
-async function dealerTurn() {
+async function dealerTurn(ep) {
   await sleep(340 * sp());
+  if (ep !== undefined && ep !== G.epoch) return;
   setActiveSeat('dealer');
   G.dealer.revealed = true;
   SFX.flip();
   revealDealerFirst();
   await sleep(420 * sp());
+  if (ep !== undefined && ep !== G.epoch) return;
 
   let guard = 0;
   while (guard++ < 30) {
     if (G.dealer.total >= BUST - EPS) break;
     if (!dealerWantsHit()) break;
     SFX.hit();
-    await dealTo(G.dealer, false);
+    await dealTo(G.dealer, false, ep);
+    if (ep !== undefined && ep !== G.epoch) return;
     if (isBust(G.dealer.total)) {
       SFX.bust();
       logMsg('<b>庄家</b> 爆点 · ' + fmtTotal(G.dealer.total), 'good');
       break;
     }
     await sleep(360 * sp());
+    if (ep !== undefined && ep !== G.epoch) return;
   }
   G.dealer.status = isBust(G.dealer.total) ? 'busted' : 'stood';
   renderTags(G.dealer);
@@ -1739,85 +1766,113 @@ async function playRound() {
     modalGameOver();
     return;
   }
+
   G.busy = true;
+  const ep = ++G.epoch;          /* 这一局的代次；任何 await 之后都要验一下还在不在 */
   G.phase = 'dealing';
   G.round++;
   G.roundStartChips = G.chips;
   G.roundDelta = 0;
   G.roundReview = [];
+  G.lastResults = null;
 
-  clearTable();
-  $('#log-bar').innerHTML = '';
-  showPanel('wait');
-  $('#wait-text').textContent = '洗牌发牌…';
+  try {
+    clearTable();
+    $('#log-bar').innerHTML = '';
+    showPanel('wait');
+    $('#wait-text').textContent = '洗牌发牌…';
 
-  G.deck = shuffleArr(buildDeck(G.rules.joker));
-  for (const p of G.players) {
-    p.hand = []; p.total = 0; p.status = 'idle'; p.doubled = false; p.delta = 0; p.outcome = null;
+    G.deck = shuffleArr(buildDeck(G.rules.joker));
+    for (const p of G.players) {
+      p.hand = []; p.total = 0; p.status = 'idle'; p.doubled = false; p.delta = 0; p.outcome = null;
+    }
+    G.dealer.hand = []; G.dealer.total = 0; G.dealer.status = 'idle'; G.dealer.revealed = false; G.dealer.delta = 0;
+    updateHUD();
+    scheduleCounter();
+
+    /* 下注 */
+    const myBet = clamp(G.bet, G.minBet, Math.min(G.maxBet, G.chips));
+    G.players[0].bet = myBet;
+    showBet(G.players[0], myBet);
+    SFX.chip();
+    for (let i = 1; i < G.players.length; i++) {
+      const ai = G.players[i];
+      const hi = Math.max(G.minBet, Math.min(G.maxBet, ai.chips));
+      let b = G.minBet + randInt(Math.max(1, Math.floor((hi - G.minBet) / 10) + 1)) * 10;
+      b = clamp(b, G.minBet, hi);
+      ai.bet = b;
+      showBet(ai, b);
+    }
+    await sleep(260 * sp());
+    if (ep !== G.epoch) return;
+
+    /* 发牌 */
+    for (const p of G.players) {
+      await dealTo(p, false, ep);
+      if (ep !== G.epoch) return;
+    }
+    await dealTo(G.dealer, true, ep);
+    if (ep !== G.epoch) return;
+    G.phase = 'playing';
+    scheduleCounter();
+
+    /* 你 */
+    await humanTurn();
+    if (ep !== G.epoch) return;
+    await sleep(240 * sp());
+    if (ep !== G.epoch) return;
+
+    /* AI 闲家 */
+    for (let i = 1; i < G.players.length; i++) {
+      if (ep !== G.epoch) return;
+      if (G.players[i].status === 'idle') await aiTurn(G.players[i], ep);
+    }
+    if (ep !== G.epoch) return;
+
+    /* 庄家 */
+    await dealerTurn(ep);
+    if (ep !== G.epoch) return;
+
+    /* 结算 */
+    G.phase = 'settle';
+    setActiveSeat(null);
+    showPanel('wait');
+    $('#wait-text').textContent = '结算…';
+    const results = settle();
+    const me = G.players[0];
+    recordStats(G.roundDelta, me);
+    G.lastResults = results;
+
+    for (const r of results) {
+      if (!r.p.isHuman) floatDelta(r.p.seat, r.delta);
+    }
+    await sleep(420 * sp());
+    if (ep !== G.epoch) return;
+    floatDelta('human', G.roundDelta);
+
+    await sleep(700 * sp());
+    if (ep !== G.epoch) return;
+    G.busy = false;
+
+    if (G.mode === 'campaign' && !G.levelDone) {
+      const L = LEVELS[G.levelIndex];
+      if (G.chips >= L.target) { G.levelDone = true; levelClear(); return; }
+      if (G.chips <= 0 || G.round >= L.rounds) { G.levelDone = true; levelFail(); return; }
+    }
+    if (G.chips <= 0 && G.mode === 'classic') { modalGameOver(); return; }
+
+    showResult(results);
+  } catch (err) {
+    console.error('[playRound]', err);
+    if (ep === G.epoch) {
+      G.busy = false;
+      G.phase = 'idle';
+      showPanel('bet');
+      toast('这局出了点问题，已重置');
+    }
+  } finally {
+    if (ep === G.epoch) G.busy = false;
   }
-  G.dealer.hand = []; G.dealer.total = 0; G.dealer.status = 'idle'; G.dealer.revealed = false; G.dealer.delta = 0;
-  updateHUD();
-  scheduleCounter();
-
-  /* 下注 */
-  const myBet = clamp(G.bet, G.minBet, Math.min(G.maxBet, G.chips));
-  G.players[0].bet = myBet;
-  showBet(G.players[0], myBet);
-  SFX.chip();
-  for (let i = 1; i < G.players.length; i++) {
-    const ai = G.players[i];
-    const hi = Math.max(G.minBet, Math.min(G.maxBet, ai.chips));
-    let b = G.minBet + randInt(Math.max(1, Math.floor((hi - G.minBet) / 10) + 1)) * 10;
-    b = clamp(b, G.minBet, hi);
-    ai.bet = b;
-    showBet(ai, b);
-  }
-  await sleep(260 * sp());
-
-  /* 发牌 */
-  for (const p of G.players) await dealTo(p, false);
-  await dealTo(G.dealer, true);
-  G.phase = 'playing';
-  scheduleCounter();
-
-  /* 你 */
-  await humanTurn();
-  await sleep(240 * sp());
-
-  /* AI 闲家 */
-  for (let i = 1; i < G.players.length; i++) {
-    if (G.players[i].status === 'idle') await aiTurn(G.players[i]);
-  }
-
-  /* 庄家 */
-  await dealerTurn();
-
-  /* 结算 */
-  G.phase = 'settle';
-  setActiveSeat(null);
-  showPanel('wait');
-  $('#wait-text').textContent = '结算…';
-  const results = settle();
-  const me = G.players[0];
-  recordStats(G.roundDelta, me);
-
-  for (const r of results) {
-    if (!r.p.isHuman) floatDelta(r.p.seat, r.delta);
-  }
-  await sleep(420 * sp());
-  floatDelta('human', G.roundDelta);
-
-  await sleep(700 * sp());
-  G.busy = false;
-
-  if (G.mode === 'campaign' && !G.levelDone) {
-    const L = LEVELS[G.levelIndex];
-    if (G.chips >= L.target) { G.levelDone = true; levelClear(); return; }
-    if (G.chips <= 0 || G.round >= L.rounds) { G.levelDone = true; levelFail(); return; }
-  }
-  if (G.chips <= 0 && G.mode === 'classic') { modalGameOver(); return; }
-
-  showResult(results);
 }
 
 /* ==========================================================================
@@ -1837,6 +1892,7 @@ function openModal(html, opts) {
   root.appendChild(bd);
   root.appendChild(m);
   if (!opts.persistent) bd.onclick = closeModal;
+  if (opts.onClose) m._onClose = opts.onClose;
   requestAnimationFrame(() => { bd.classList.add('on'); m.classList.add('on'); });
   m.querySelectorAll('[data-close]').forEach(b => b.onclick = () => { SFX.click(); closeModal(); });
   return m;
@@ -1844,20 +1900,36 @@ function openModal(html, opts) {
 
 function closeModal() {
   const root = $('#modal-root');
+  const m = root.querySelector('.modal');
+  const hook = m && m._onClose;
   const seq = ++modalSeq;
   root.classList.remove('on');
   root.querySelectorAll('.modal,.backdrop').forEach(e => e.classList.remove('on'));
-  setTimeout(() => { if (seq === modalSeq) root.innerHTML = ''; }, 210);
+  setTimeout(() => {
+    if (seq !== modalSeq) return;      /* 这 0.21 秒里又开了新弹窗，别动它 */
+    root.innerHTML = '';
+    if (hook) { try { hook(); } catch (e) {} }
+  }, 210);
 }
 
 /* ==========================================================================
    二十 · 主菜单 / 关卡 / 设置 / 战绩
    ========================================================================== */
 function modalMainMenu() {
+  const inGame = G.phase && G.phase !== 'idle';
+  const resumeItem = inGame
+    ? '<button class="menu-item" data-act="resume">' +
+        '<div class="mi-ico">▶</div>' +
+        '<div><div class="mi-t">回到牌桌</div><div class="mi-d">' +
+          (G.phase === 'settle' ? '看这局的结果' : '继续当前这局，进度没丢') +
+        '</div></div>' +
+      '</button>'
+    : '';
   const m = openModal(
     '<h2>十 点 半</h2>' +
     '<div class="sub">一张牌桌 · 四个座位 · 算得清的人赢</div>' +
     '<div class="menu-list">' +
+      resumeItem +
       '<button class="menu-item" data-act="classic">' +
         '<div class="mi-ico">♠</div>' +
         '<div><div class="mi-t">经典桌</div><div class="mi-d">无限局，规则全开，自己调注练手</div></div>' +
@@ -1879,13 +1951,30 @@ function modalMainMenu() {
         '<div class="mi-ico">⚙</div>' +
         '<div><div class="mi-t">设置</div><div class="mi-d">音效 / 算牌器 / 速度</div></div>' +
       '</button>' +
-    '</div>'
+    '</div>',
+    { onClose: resumeBoard }
   );
+  if (resumeItem) {
+    m.querySelector('[data-act="resume"]').onclick = () => {
+      SFX.click();
+      closeModal();
+      resumeBoard();
+    };
+  }
   m.querySelector('[data-act="classic"]').onclick = () => { SFX.click(); closeModal(); startClassic(); };
   m.querySelector('[data-act="campaign"]').onclick = () => { SFX.click(); modalLevels(); };
   m.querySelector('[data-act="howto"]').onclick = () => { SFX.click(); modalHowTo(); };
   m.querySelector('[data-act="stats"]').onclick = () => { SFX.click(); modalStats(); };
   m.querySelector('[data-act="settings"]').onclick = () => { SFX.click(); modalSettings(); };
+}
+
+/** 从菜单回到牌桌：把跟当前阶段匹配的下方面板摆回来 */
+function resumeBoard() {
+  if (G.phase === 'settle' && G.lastResults) { showResult(G.lastResults); return; }
+  if (G.phase === 'human') { showPanel('action'); scheduleCounter(); return; }
+  if (G.phase === 'idle') { showPanel('bet'); scheduleCounter(); return; }
+  showPanel('wait');
+  $('#wait-text').textContent = G.phase === 'settle' ? '结算…' : '进行中…';
 }
 
 function modalLevels() {
@@ -2098,6 +2187,7 @@ function showResult(results) {
 }
 
 function nextRound() {
+  if (G.busy) return;
   closeModal();
   if (G.chips < G.minBet) { modalGameOver(); return; }
   if (G.mode === 'campaign') {
@@ -2210,6 +2300,8 @@ function setupTable() {
 }
 
 function startClassic() {
+  abortCurrentRound();
+  closeModal();
   G.mode = 'classic';
   G.levelIndex = -1;
   G.rules = { fiveSmall: true, joker: true, tenHalfDouble: true, pushRule: 'push' };
@@ -2235,6 +2327,8 @@ function startClassic() {
 }
 
 function startLevel(i) {
+  abortCurrentRound();
+  closeModal();
   const L = LEVELS[i];
   G.mode = 'campaign';
   G.levelIndex = i;
@@ -2416,6 +2510,26 @@ async function runSelfTest() {
     log('wins=' + wins + '  losses=' + losses + '  pushes=' + pushes + '  busts=' + busts + '  errs=' + errs);
     log('finalChips=' + G.chips + '  deckLeft=' + G.deck.length);
     log('stats=' + JSON.stringify(SAVE.stats));
+
+    log('');
+    log('=== 切模式回归（局中途打断） ===');
+    TEST_FAST = false;                            /* 用正常速度，才能真的卡在局中途 */
+    installBot(null);
+    startClassic();
+    const stalePromise = playRound();            /* 故意不 await，模拟「一局还在进行」 */
+    stalePromise.catch(e => log('STALE_ERR ' + e.message));
+    await sleep(700);
+    log('局中 busy=' + G.busy + ' phase=' + G.phase + ' epoch=' + G.epoch);
+    startClassic();                               /* 中途切模式 */
+    await sleep(250);
+    log('切后 busy=' + G.busy + ' phase=' + G.phase + ' epoch=' + G.epoch);
+    TEST_FAST = true;
+    const beforeSwitch = G.chips;
+    await playRound();                            /* 新一局必须能正常打完 */
+    closeModal();
+    log('新模式首局 delta=' + G.roundDelta + ' chips=' + beforeSwitch + '->' + G.chips +
+      ' busy=' + G.busy + ' phase=' + G.phase);
+    log('（期望：切后 busy=false、phase=idle；新模式能正常跑完，不卡死）');
 
     log('');
     log('=== CAMPAIGN L1 ===');
